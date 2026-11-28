@@ -1,12 +1,14 @@
 # Guardrail Forge
 
-**Correct Claude once. It stays corrected. Ask once. It keeps doing it.**
+**Turn recurring corrections and tasks into tested hooks for Claude Code and local Codex.**
 
 [![tests](https://github.com/MohammedAtya/guardrail-forge/actions/workflows/tests.yml/badge.svg)](https://github.com/MohammedAtya/guardrail-forge/actions/workflows/tests.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![version](https://img.shields.io/badge/version-3.0.0-informational)
 
-A skill for [Claude Code](https://claude.com/claude-code). When you tell Claude "don't do that again", it usually writes a line in `CLAUDE.md`. In a long session that line gets forgotten and the mistake comes back.
+For Codex setup, see [Install for Codex](#install-for-codex).
+
+Originally built for [Claude Code](https://claude.com/claude-code). When you tell Claude "don't do that again", it usually writes a line in `CLAUDE.md`. In a long session that line gets forgotten and the mistake comes back.
 
 Guardrail Forge turns the correction into a **rule that a small program checks before every action Claude takes**. It doesn't depend on Claude's memory, so it can't be forgotten.
 
@@ -51,7 +53,26 @@ You:     yes
 
 From then on you never ask "did you rebuild it?" again. When the new exe lands, you see `✓ always-rule desktop-build: done (App.exe updated 14:32)`.
 
-## Install
+## Install for Codex
+
+With local Codex CLI on macOS or Linux and Python 3.9+, run these commands from this checkout to make both skills available to your account. Use the project's `.agents/skills` directory instead for project-only discovery.
+
+```bash
+mkdir -p ~/.agents/skills
+cp -RL codex/skills/forge codex/skills/always ~/.agents/skills/
+```
+
+Open Codex in the project you want to guard. Try `$forge never hand-edit src/generated/` or `$always run pytest after editing Python files`. Codex previews the rule and tests it before adding it. On first use, the skill can set up the project hooks, or you can run the installer from the target project yourself:
+
+```bash
+python3 ~/.agents/skills/forge/scripts/codex_forge.py install --project-dir .
+```
+
+In the trusted project, open `/hooks` and review and enable Forge's four hooks. Reopen Codex if the registrations are not visible yet. Run `python3 .codex/guardrails/codex_forge.py doctor` to check registrations and fixtures. Repeat the install command after moving the checkout or updating the skills.
+
+Project rules live in `.codex/guardrails/rules.json`. The Codex adapter supports shell and patch denials, reminders, task ordering, and end-of-turn checks. It records matched task transitions locally, so live gates work even when Codex supplies no transcript. Historical backtests use available project JSONL rollout files and report their coverage. An artifact timestamp can verify a build result. A command-only rule records that the command ran. Codex manages its own sandbox and approvals. See the [Codex hooks documentation](https://developers.openai.com/codex/hooks/) for supported tools and trust settings.
+
+## Install for Claude Code
 
 **As a plugin (recommended)**, inside Claude Code:
 
@@ -187,7 +208,7 @@ Personal habits can go in `~/.claude/guardrails/` instead, so they apply to ever
 python3 -m unittest discover -s skills/forge/tests -v
 ```
 
-74 tests: parsing, every rule type including always-rules, the tamper ratchet, the backtest and the sandbox lock. The design was stress-tested against 76 bypass attempts (0 got through, 0 false positives) and in live Claude Code sessions. It was reviewed along the way by DeepSeek R1, DeepSeek V4 and Gemma 4.
+The suite covers Codex installation, hook payloads, scoped history, parsing, every rule type including always-rules, the tamper ratchet, the backtest and the sandbox lock. The design was stress-tested against 76 bypass attempts (0 got through, 0 false positives) and in live Claude Code sessions. It was reviewed along the way by DeepSeek R1, DeepSeek V4 and Gemma 4.
 
 The skills' instructions are in [`skills/forge/SKILL.md`](skills/forge/SKILL.md) and [`skills/always/SKILL.md`](skills/always/SKILL.md); the rule format is in [`skills/forge/reference/rules.md`](skills/forge/reference/rules.md).
 
