@@ -4,7 +4,7 @@
 
 [![tests](https://github.com/MohammedAtya/guardrail-forge/actions/workflows/tests.yml/badge.svg)](https://github.com/MohammedAtya/guardrail-forge/actions/workflows/tests.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
-![version](https://img.shields.io/badge/version-3.0.0-informational)
+![version](https://img.shields.io/badge/version-3.1.0-informational)
 
 For Codex setup, see [Install for Codex](#install-for-codex).
 
