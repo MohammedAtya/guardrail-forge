@@ -48,7 +48,7 @@ CLASSES = ("safety", "convention", "style")
 DECISIONS = {"PreToolUse": ("deny", "ask"), "PostToolUse": ("nudge",), "Stop": ("block",)}
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 HOOK_MARK = "guardrails/forge.py"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 LEDGER_TAIL_BYTES = 256 * 1024
 LEDGER_ROTATE_BYTES = 5 * 1024 * 1024
 MUTATING_TOOLS = re.compile(r"Edit|Write|MultiEdit|NotebookEdit|Bash")
@@ -892,25 +892,30 @@ def done_description(rule):
 
 # ---------------------------------------------------------------- evaluation
 
-def protected_files(cwd):
+def protected_files(cwd, codex=False):
     """Files whose change would loosen guardrails: this scope's guardrail files and every
     Claude Code settings file that could deregister the hooks or set disableAllHooks."""
     root = os.environ.get("CLAUDE_PROJECT_DIR") or cwd
-    dirs = {os.path.dirname(HERE), os.path.join(root, ".claude"), os.path.join(os.path.expanduser("~"), ".claude")}
     files = [os.path.join(HERE, f) for f in GUARDRAIL_FILES]
-    files += [os.path.join(d, f) for d in dirs for f in SETTINGS_FILES]
+    if codex:
+        dirs = {os.path.dirname(HERE), os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")}
+        files += [os.path.join(HERE, f) for f in ("codex_forge.py", "events.sqlite3")]
+        files += [os.path.join(d, f) for d in dirs for f in ("hooks.json", "config.toml")]
+    else:
+        dirs = {os.path.dirname(HERE), os.path.join(root, ".claude"), os.path.expanduser("~/.claude")}
+        files += [os.path.join(d, f) for d in dirs for f in SETTINGS_FILES]
     return {os.path.realpath(f) for f in files}
 
 
-def tamper_reason(tool_name, tool_input, cwd):
+def tamper_reason(tool_name, tool_input, cwd, codex=False):
     """Built-in ratchet: tightening is free, loosening asks the human. Not stored in rules.json."""
     if not MUTATING_TOOLS.fullmatch(tool_name or ""):
         return None
-    guarded = protected_files(cwd)
+    guarded = protected_files(cwd, codex)
     own = {os.path.realpath(os.path.join(HERE, f)) for f in GUARDRAIL_FILES}
     cmd = tool_input.get("command") if isinstance(tool_input.get("command"), str) else ""
-    if "disableAllHooks" in cmd or "disableAllHooks" in str(tool_input.get("content", "")) \
-            or "disableAllHooks" in str(tool_input.get("new_string", "")):
+    if not codex and any("disableAllHooks" in value for value in
+                         (cmd, str(tool_input.get("content", "")), str(tool_input.get("new_string", "")))):
         return "it would set disableAllHooks, switching every guardrail off", "deny"
     for v in field_values(tool_input, "path"):
         x = expand(v, cwd)
@@ -926,6 +931,8 @@ def tamper_reason(tool_name, tool_input, cwd):
     if tool_input.get("dangerouslyDisableSandbox") and any(r.get("sandbox") for r in sandbox_rules_cache()):
         return "it runs outside the sandbox that locks protected paths", "ask"
     for sub in split_command(cmd):
+        if codex and re.search(r"(?:^|[ /])(?:codex_)?forge\.py\s+remove\b", sub):
+            return "it removes a guardrail rule", "deny"
         if re.search(r"(^|/)forge\.py\s+remove\b", sub):
             return "it removes a guardrail rule", "ask"
         if re.search(r"(^|/)forge\.py\s+sandbox\s+(off|exclude)\b", sub):
@@ -969,6 +976,8 @@ TAMPER_RULE = {"id": "forge-tamper", "class": "safety", "decision": "ask"}
 
 def payload_events(payload):
     """The session so far as (name, input, time) events: `_calls` (fixtures, backtest) or the transcript."""
+    if "_live_events" in payload:
+        return payload["_live_events"]
     calls = payload.get("_calls")
     if calls is None:
         return transcript_events(payload.get("transcript_path", ""))
@@ -987,7 +996,7 @@ def as_due(rule, armed, key, attempt=None, failed=False, ran=None, detail=""):
         msg += (f" It ran ({summarise(ran[0], ran[1])[:100]}{at(ran)}) but the result is missing: "
                 f"{detail or done_description(rule)}. Find out why and fix it.")
     elif rule.get("require", {}).get("slow_minutes"):
-        msg += (" This takes a while: start it in the background (run_in_background), tell the user it is running, "
+        msg += (" This takes a while: start it in the background, tell the user it is running, "
                 "and check the result when it finishes.")
     if attempt == ATTEMPTS:
         msg += " This is the last attempt: if it fails again, stop and tell the user what failed and what you tried."
@@ -996,7 +1005,7 @@ def as_due(rule, armed, key, attempt=None, failed=False, ran=None, detail=""):
 
 CONTROL_NOTES = {
     "skip": "⏭ Skipped always-rule {id} for these changes, as you asked.",
-    "pause": "⏸ always-rule {id} is paused for this session. Say /always resume {id} to turn it back on.",
+    "pause": "⏸ always-rule {id} is paused for this session. Say {command} resume {id} to turn it back on.",
     "resume": "▶ always-rule {id} is back on.",
 }
 NO_MEMO = {"seen": set(), "attempts": {}, "noted": set(), "confirmed": set(), "handed": set()}
@@ -1054,7 +1063,7 @@ def evaluate_stop(active, payload, cwd, now, memo):
         for action, k in st["notes"]:
             nk = due_key(events[k])
             if (r["id"], nk) not in memo["noted"]:
-                notes.append(CONTROL_NOTES[action].format(id=r["id"]))
+                notes.append(CONTROL_NOTES[action].format(id=r["id"], command=payload.get("_always_command", "/always")))
                 log.append({"kind": "note", "rule": r["id"], "note": action, "key": nk})
         if st["status"] not in ("due", "done"):
             continue
@@ -1070,7 +1079,7 @@ def evaluate_stop(active, payload, cwd, now, memo):
         if tries >= ATTEMPTS:  # handed to the user: remind at every reply's end, never block again
             notes.append(f"⚠ always-rule {r['id']} is still not done after {ATTEMPTS} attempts"
                          f" ({detail or 'not done'}). It stays on the list until it is done, "
-                         f"or you say /always skip {r['id']}.")
+                         f"or you say {payload.get('_always_command', '/always')} skip {r['id']}.")
             if rk not in memo["handed"]:
                 log.append({"kind": "handoff", "rule": r["id"], "key": key})
             continue
@@ -1101,7 +1110,7 @@ def evaluate(rules, event, payload, builtin=True, memo=None):
     fired = [r for r in active if call_matches(r, tool_name, tool_input, cwd)]
     if any(r.get("require") for r in fired):  # always-rules: this call is allowed only once the task is done
         prior = payload_events(payload)
-        if prior and prior[-1][:2] == (tool_name, tool_input):  # the transcript may already hold this call
+        if "_live_events" not in payload and prior and prior[-1][:2] == (tool_name, tool_input):  # the transcript may already hold this call
             prior = prior[:-1]
         current = (tool_name, tool_input, now)
         keep = []
@@ -1996,14 +2005,18 @@ def backtest_report(rule, result, limit=6):
     return "\n".join(lines)
 
 
-def cmd_backtest(args):
+def project_history(args, text):
+    return history_calls(default_history_dirs(args), text=text)
+
+
+def cmd_backtest(args, read_history=project_history):
     """forge.py backtest RULE.json|-|--all [--transcripts DIR] [--project-dir DIR] [--fixtures]"""
     if not args:
         return fail("usage: forge.py backtest RULE.json|-|--all [--transcripts DIR] [--project-dir DIR] [--fixtures]")
     root = os.path.abspath(arg_value(args, "--project-dir", os.path.dirname(os.path.dirname(HERE))))
     os.environ.setdefault("CLAUDE_PROJECT_DIR", root)
     rules = load_rules(paths(), log=False) if args[0] == "--all" else [read_rule_arg(args[0])]
-    history = history_calls(default_history_dirs(args), text=any(r.get("require") for r in rules))
+    history = read_history(args, text=any(r.get("require") for r in rules))
     corpus = corpus_calls(root)
     for rule in rules:
         result = run_backtest(rule, history, corpus, root)
@@ -2018,13 +2031,13 @@ def cmd_backtest(args):
     return 0
 
 
-def cmd_harvest(args):
+def cmd_harvest(args, corrections=None):
     """Cluster repeated corrections from past sessions; each cluster is a /forge candidate."""
     project = os.path.abspath(arg_value(args, "--project-dir", os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()))
     default_dir = os.path.join(os.path.expanduser("~"), ".claude", "projects", re.sub(r"[^A-Za-z0-9]", "-", project))
     tdir = arg_value(args, "--transcripts", default_dir)
     min_count = int(arg_value(args, "--min", "2"))
-    items = correction_texts(tdir)
+    items = correction_texts(tdir) if corrections is None else corrections
     words = lambda t: {w for w in re.findall(r"[\w'.\-/]{3,}", t.lower()) if w not in STOPWORDS}
     clusters = []  # [tokens, [items]]
     for item in items:
@@ -2039,7 +2052,8 @@ def cmd_harvest(args):
             clusters.append([set(toks), [item]])
     repeated = sorted([c for c in clusters if len({i[1] for i in c[1]}) >= min_count or len(c[1]) >= min_count + 1],
                       key=lambda c: -len(c[1]))
-    print(f"Harvest: {len(items)} correction-like messages in {len(glob_files(tdir))} session(s) under {tdir}")
+    print(f"Harvest: {len(items)} correction-like messages" + (
+        f" in {len(glob_files(tdir))} session(s) under {tdir}" if corrections is None else " in Codex project history"))
     if not repeated:
         print(f"No correction repeated {min_count}+ times. Nothing to forge yet.")
     for c in repeated[:10]:
@@ -2058,7 +2072,8 @@ def cmd_harvest(args):
         print(f"\n{len(c[1])}x across {sessions} session(s); likely {' or '.join(kinds) or 'prose'}:")
         for date, _, text in c[1][:3]:
             print(f"   {date}  \"{redact(' '.join(text.split()))[:160]}\"")
-    print("\nNothing was changed. Pick a cluster and run /forge with it to make it a guardrail.")
+    skill = "/forge" if corrections is None else "$forge"
+    print(f"\nNothing was changed. Pick a cluster and run {skill} with it to make it a guardrail.")
     return 0
 
 
@@ -2067,13 +2082,15 @@ def read_rule_arg(src):
     return json.loads(raw)
 
 
-def cmd_add(args):
+def cmd_add(args, read_history=project_history, validate_host=None):
     if not args:
         return fail("usage: forge.py add RULE.json|- [--dry-run]")
     p = paths()
     rule = read_rule_arg(args[0])
     rules = load_json(p["rules"], [])
     errs = validate(rule, {r["id"] for r in rules})
+    if not errs and validate_host:
+        errs += validate_host(rule)
     if errs:
         print("INVALID RULE:\n  " + "\n  ".join(errs))
         return 2
@@ -2085,12 +2102,12 @@ def cmd_add(args):
         print("Narrow the pattern or add an `unless`; never delete a fixture to go green.")
         return 3
     print(f"GREEN: {checks} checks passed across {len(candidate)} rule(s).")
-    if rule["class"] == "safety" and not rule.get("permission_deny"):
+    if not validate_host and rule["class"] == "safety" and not rule.get("permission_deny"):
         print("NOTE: safety rule without permission_deny: only one layer of protection.")
     if "--no-backtest" not in args:
         root = os.path.abspath(arg_value(args, "--project-dir", os.path.dirname(os.path.dirname(HERE))))
         os.environ.setdefault("CLAUDE_PROJECT_DIR", root)
-        result = run_backtest(rule, history_calls(default_history_dirs(args), text=bool(rule.get("require"))),
+        result = run_backtest(rule, read_history(args, text=bool(rule.get("require"))),
                               corpus_calls(root), root)
         print(backtest_report(rule, result, limit=3))
         rule.setdefault("provenance", {})["backtest"] = {  # travels with rules.json to teammates
@@ -2102,7 +2119,7 @@ def cmd_add(args):
         if asking:
             print(f"PROMPT BUDGET: {len(asking)} other rule(s) already ask the user ({per_week:.0f} prompts in the "
                   f"last 7 days). Prefer deny-with-reason unless the user really wants to decide each time.")
-    before = load_json(p["settings"], {})
+    before = {} if validate_host else load_json(p["settings"], {})
     after = json.loads(json.dumps(before))
     if sandbox_globs(rule):
         set_deny_write(after, add=sandbox_globs(rule))
@@ -2129,11 +2146,12 @@ def cmd_add(args):
         write_json(p["settings"], after)
         print(settings_diff(before, after, p["settings"]))
     ledger_append(p, {"kind": "added", "rule": rule["id"]})
-    print(f"Added {rule['id']} ({rule['class']}, {rule['event']} -> {rule['decision']}). Undo: forge.py remove {rule['id']}")
+    engine = "codex_forge.py" if validate_host else "forge.py"
+    print(f"Added {rule['id']} ({rule['class']}, {rule['event']} -> {rule['decision']}). Undo: {engine} remove {rule['id']}")
     return 0
 
 
-def cmd_remove(args):
+def cmd_remove(args, manage_settings=True):
     if not args:
         return fail("usage: forge.py remove RULE_ID")
     p = paths()
@@ -2150,7 +2168,7 @@ def cmd_remove(args):
     still_needed = {e for r in keep for e in r.get("permission_deny", [])}
     drop = [e for e in rule.get("permission_deny", []) if e not in still_needed]
     sandbox_drop = [g for g in sandbox_globs(rule) if g not in {x for r in keep for x in sandbox_globs(r)}]
-    if drop or sandbox_drop:
+    if manage_settings and (drop or sandbox_drop):
         before = load_json(p["settings"], {})
         after = json.loads(json.dumps(before))
         if drop:
@@ -2169,14 +2187,14 @@ LAST_STATE = {"done": "last done {ts}", "handoff": "handed to the user {ts} (sti
               "fire": "last due {ts}", "note": "{note} {ts}"}
 
 
-def cmd_list(args):
+def cmd_list(args, always_command="/always"):
     """forge.py list [--always]: every rule; --always shows only always-rules, with their last state."""
     p = paths()
     rules = load_json(p["rules"], [])
     only_always = "--always" in args
     shown = [r for r in rules if r.get("require") or not only_always]
     if not shown:
-        print("No always-rules yet. Create one with /always <what Claude should always do>." if only_always
+        print(f"No always-rules yet. Create one with {always_command} followed by the recurring task." if only_always
               else "No guardrails yet.")
     ledger = ledger_read(p, tail=False) if only_always else []
     for r in shown:
